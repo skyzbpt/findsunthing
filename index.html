@@ -618,6 +618,7 @@ header.scrolled{box-shadow:0 6px 24px rgba(43,35,51,.08)}
   transition:transform .35s;
 }
 .work:hover{transform:translateY(-6px)}
+.work:focus-visible{outline:2px solid var(--lilac-deep);outline-offset:4px;border-radius:10px}
 .work .nail{
   aspect-ratio:3/4;overflow:hidden;
   border-radius:22px; /* 方圓形相框 */
@@ -935,6 +936,18 @@ header.scrolled{box-shadow:0 6px 24px rgba(43,35,51,.08)}
   max-width:86vw;text-align:center;
 }
 .toast.show{opacity:1;transform:translateX(-50%)}
+
+/* 回頂端按鈕 */
+.to-top{
+  position:fixed;right:20px;bottom:26px;width:44px;height:44px;border-radius:50%;
+  border:1px solid var(--line);background:rgba(253,251,252,.92);backdrop-filter:blur(8px);
+  color:var(--lilac-deep);font-size:1.1rem;line-height:1;cursor:pointer;z-index:90;
+  box-shadow:0 10px 26px rgba(43,35,51,.14);
+  opacity:0;pointer-events:none;transform:translateY(14px);
+  transition:opacity .3s,transform .3s,color .3s;
+}
+.to-top.show{opacity:1;pointer-events:auto;transform:none}
+.to-top:hover,.to-top:focus-visible{color:var(--blush-deep);transform:translateY(-3px)}
 
 /* ============================================================
    產品專區
@@ -1872,7 +1885,9 @@ footer .en{font-family:var(--en);font-style:italic;font-size:1rem;margin-bottom:
 </div>
 
 <!-- ===== 提示泡泡 ===== -->
-<div class="toast" id="toast"></div>
+<button class="to-top" id="toTop" aria-label="回到頁面頂端">↑</button>
+
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
 
 <!-- ===== 燈箱 ===== -->
 <div class="lightbox" id="lightbox">
@@ -1997,6 +2012,12 @@ function closeMenu(){
 
 /* ===== 燈箱 ===== */
 const lb=document.getElementById('lightbox');
+/* 鍵盤（Enter / 空白鍵）也能開啟作品燈箱 */
+document.getElementById('worksGrid').addEventListener('keydown',e=>{
+  if(e.key!=='Enter'&&e.key!==' ')return;
+  const w=e.target.closest('.work');
+  if(w){e.preventDefault();w.click();}
+});
 document.getElementById('worksGrid').addEventListener('click',e=>{
   const w=e.target.closest('.work');if(!w)return;
   document.getElementById('lbNail').innerHTML=w.querySelector('.nail').innerHTML;
@@ -2162,6 +2183,9 @@ function onScrollFx(){
   progressEl.style.transform='scaleX('+(max>0?Math.min(1,y/max):0)+')';
   /* 導覽列陰影 */
   headerEl.classList.toggle('scrolled',y>10);
+  /* 回頂端按鈕：捲過一個畫面高度後顯示 */
+  const tt=document.getElementById('toTop');
+  if(tt)tt.classList.toggle('show',y>innerHeight*0.8);
   if(reduceMotion)return;
   /* 光暈視差：三層不同速度 */
   if(auraSpans[0])auraSpans[0].style.marginTop=(y*0.06)+'px';
@@ -2397,7 +2421,7 @@ let works=store.get('fs_works_v2')||worksDefaults();
 
 function renderWorks(){
   document.getElementById('worksGrid').innerHTML=works.map(w=>
-    '<figure class="work" data-cat="'+w.cat+'" data-desc="'+String(w.desc||'').replace(/"/g,'&quot;')+'">'+
+    '<figure class="work" tabindex="0" role="button" aria-label="檢視作品：'+String(w.title||'').replace(/"/g,'&quot;')+'" data-cat="'+w.cat+'" data-desc="'+String(w.desc||'').replace(/"/g,'&quot;')+'">'+
       '<div class="nail">'+
         (w.img?'<img src="'+w.img+'" alt="'+w.title+'">':(w.svg||'<div class="ph-default"></div>'))+
       '</div>'+
@@ -2575,27 +2599,40 @@ document.getElementById('authSubmit').addEventListener('click',async()=>{
     if(!name){err.textContent='請輸入姓名';return}
     if(pass.length<4){err.textContent='密碼至少需要 4 碼';return}
     if(pass!==pass2){err.textContent='兩次輸入的密碼不一致';return}
-    if(users[acc]){err.textContent='這個帳號已經註冊過了，請直接登入';return}
+    const accN=acc.replace(/[-\s]/g,'');
+    if(!/^09\d{8}$/.test(accN)){err.textContent='手機號碼格式不正確，請輸入 09 開頭共 10 碼';return}
+    if(users[acc]||users[accN]){err.textContent='這個帳號已經註冊過了，請直接登入';return}
         const gender=document.getElementById('regGender').value;
     const regBirthday=document.getElementById('regBirthday').value;
-    users[acc]={name,phone:acc,gender,birthday:regBirthday,passHash:await hashStr(pass)};
+    users[accN]={name,phone:accN,gender,birthday:regBirthday,passHash:await hashStr(pass)};
     saveUsers(users);
-    store.set('fs_session',acc);
-    issueCoupon(acc,100,'入會禮');
-    sbSaveUser(acc,getUsers()[acc]);/* 同步到 Supabase */
+    store.set('fs_session',accN);
+    issueCoupon(accN,100,'入會禮');
+    sbSaveUser(accN,getUsers()[accN]);/* 同步到 Supabase */
     toast('註冊成功，已送妳 $100 折價券 ✦');
     renderMemberArea();
   }else{
-    let u=users[acc];
-    if(!u){/* 嘗試從 Supabase 讀取 */
-      const sb=await sbLoadUser(acc);
-      if(sb){users[acc]=sb;saveUsers(users);u=sb;}
+    /* 帳號比對：先用原輸入，再退回去除「-」與空白的正規化格式（相容舊帳號） */
+    let key=acc,u=users[key];
+    if(!u){const accN=acc.replace(/[-\s]/g,'');if(users[accN]){key=accN;u=users[accN];}}
+    if(!u){/* 嘗試從 Supabase 讀取（原輸入與正規化格式各試一次） */
+      let sb=await sbLoadUser(key);
+      if(!sb&&key!==acc.replace(/[-\s]/g,'')){key=acc.replace(/[-\s]/g,'');sb=await sbLoadUser(key);}
+      if(sb){users[key]=sb;saveUsers(users);u=sb;}
     }
     if(!u||u.passHash!==await hashStr(pass)){err.textContent='帳號或密碼不正確';return}
-    store.set('fs_session',acc);
+    store.set('fs_session',key);
     toast('歡迎回來，'+u.name+' ✦');
     renderMemberArea();
   }
+});
+
+/* 登入/註冊欄位按 Enter 直接送出 */
+['authAccount','authPass','regPass2','regSecA'].forEach(id=>{
+  const el=document.getElementById(id);
+  if(el)el.addEventListener('keydown',e=>{
+    if(e.key==='Enter')document.getElementById('authSubmit').click();
+  });
 });
 
 function renderMemberArea(){
@@ -2662,6 +2699,11 @@ function openMember(){
   renderMemberArea();
   memberModal.classList.add('open');scrim.classList.add('show');
   document.body.style.overflow='hidden';
+  /* 未登入時自動聚焦帳號欄，方便直接輸入 */
+  setTimeout(()=>{
+    const a=document.getElementById('authAccount');
+    if(a&&a.offsetParent)a.focus();
+  },80);
 }
 document.getElementById('memberBtn').addEventListener('click',openMember);
 document.getElementById('memberClose').addEventListener('click',closeAll);
@@ -4079,6 +4121,7 @@ document.getElementById('adminExport').addEventListener('click',async()=>{
 
 /* Esc 關閉抽屜與彈窗 */
 document.addEventListener('keydown',e=>{if(e.key==='Escape')closeAll()});
+document.getElementById('toTop').addEventListener('click',()=>window.scrollTo({top:0,behavior:'smooth'}));
 
 
 updateBadge();
