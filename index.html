@@ -1640,7 +1640,7 @@ footer .en{font-family:var(--en);font-style:italic;font-size:1rem;margin-bottom:
       </div>
       <button class="btn btn-primary btn-block" id="authSubmit">登入</button>
       <button id="forgotLink" type="button" class="forgot-link">忘記密碼？</button>
-      <p class="member-note">✦ 帳號僅保存在此裝置的瀏覽器中（密碼經雜湊處理、不存明碼），不會上傳到任何伺服器；換裝置需重新註冊。每個帳號的訂單紀錄互相獨立。</p>
+      <p class="member-note">✦ 會員資料保存在本店的會員系統（密碼經雜湊處理、不存明碼），換裝置也能直接登入。每個帳號的訂單紀錄互相獨立。</p>
     </div>
 
     <!-- 會員資訊（登入後） -->
@@ -2206,8 +2206,7 @@ window.addEventListener('error',function(ev){
 });
 
 const LINE_URL='https://line.me/R/ti/p/@285pmhmk';
-/* ↓↓↓ 管理後台密碼（上線前請務必修改！）↓↓↓ */
-const ADMIN_PASS='0';
+/* 管理後台密碼改由 Supabase 伺服器端驗證（見 supabase/security.sql），頁面原始碼中不再存放密碼 */
 
 /* 安全儲存：GitHub Pages 上用 localStorage；預覽環境被擋時自動改用記憶體 */
 const store=(()=>{
@@ -2225,6 +2224,25 @@ const store=(()=>{
 })();
 
 const fmt=n=>'NT$ '+n.toLocaleString('zh-Hant-TW');
+
+/* 安全輸出：所有插入 innerHTML 的資料（設定、會員資料）都要先跳脫 */
+const esc=s=>String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+/* 圖片網址只允許 http(s)、相對路徑與 data:image */
+function safeUrl(u){
+  u=String(u==null?'':u).trim();
+  if(!u)return '';
+  if(/^data:image\//i.test(u))return u;
+  if(/^https?:\/\//i.test(u))return u;
+  if(/^[a-z][a-z0-9+.\-]*:/i.test(u)||/^[\\\/]{2}/.test(u))return '';
+  return u;
+}
+/* 作品集的原創 SVG 以 <img> 顯示（img 內的 SVG 不會執行任何程式） */
+function svgImg(svg){
+  svg=String(svg||'');
+  if(!/^\s*<svg[\s>]/i.test(svg))return '';
+  if(!/xmlns=/.test(svg))svg=svg.replace(/<svg/i,'<svg xmlns="http://www.w3.org/2000/svg"');
+  return '<img src="data:image/svg+xml;charset=utf-8,'+esc(encodeURIComponent(svg))+'" alt="">';
+}
 
 /* 密碼雜湊（優先用瀏覽器內建 SHA-256，無安全環境時退回簡易雜湊） */
 async function hashStr(str){
@@ -2276,12 +2294,12 @@ function renderProducts(){
   const grid=document.getElementById('productGrid');
   grid.innerHTML=products.map(p=>
     '<div class="prod">'+
-      '<div class="prod-img">'+(p.img?'<img src="'+p.img+'" alt="'+p.name+'">':(p.emoji||'✦'))+'</div>'+
-      '<div class="prod-name">'+p.name+'</div>'+
-      (p.desc?'<p class="prod-desc">'+p.desc+'</p>':'')+
-      '<div class="price">'+(p.price>0?fmt(p.price)+(/起/.test(p.desc||'')?' 起':''):'敬請期待')+'</div>'+
+      '<div class="prod-img">'+(safeUrl(p.img)?'<img src="'+esc(safeUrl(p.img))+'" alt="'+esc(p.name)+'">':esc(p.emoji||'✦'))+'</div>'+
+      '<div class="prod-name">'+esc(p.name)+'</div>'+
+      (p.desc?'<p class="prod-desc">'+esc(p.desc)+'</p>':'')+
+      '<div class="price">'+(p.price>0?fmt(+p.price)+(/起/.test(p.desc||'')?' 起':''):'敬請期待')+'</div>'+
       (p.price>0
-        ?'<button class="svc-add" data-name="'+p.name+'" data-price="'+p.price+'">加入購物車</button>'
+        ?'<button class="svc-add" data-name="'+esc(p.name)+'" data-price="'+esc(+p.price||0)+'">加入購物車</button>'
         :'<span class="coming-soon">籌備中 ✨</span>')+
     '</div>'
   ).join('');
@@ -2321,32 +2339,36 @@ async function sbLoadSettings(){
     }catch(e){}
   });
 }
+/* 寫入一律透過 RPC 函式（資料表已啟用 RLS，anon 只能讀取 fs_settings） */
+async function sbRpc(fn,args){
+  try{
+    const r=await fetch(SB_URL+'/rest/v1/rpc/'+fn,{method:'POST',headers:sbH,body:JSON.stringify(args||{})});
+    const data=await r.json().catch(()=>null);
+    if(!r.ok||!data){console.warn('Supabase RPC:',fn,r.status,data);return{ok:false,error:'network'};}
+    return data;
+  }catch(e){console.warn('Supabase:',e);return{ok:false,error:'network'};}
+}
+const SB_ERR={
+  bad_credentials:'帳號或密碼不正確',
+  locked:'嘗試次數過多，請 10 分鐘後再試',
+  phone_taken:'這個帳號已經註冊過了，請直接登入',
+  bad_phone:'請輸入正確的手機號碼',
+  invalid:'資料格式不正確，請檢查後再試',
+  session:'登入已過期，請重新登入',
+  coupon:'這張折價券已無法使用',
+  not_found:'找不到此會員',
+  not_configured:'尚未設定管理密碼（請先在 Supabase 設定）',
+  network:'連線失敗，請稍後再試'
+};
+const sbErrMsg=res=>SB_ERR[res&&res.error]||SB_ERR.network;
+
+/* 管理密碼只保存在記憶體（重新整理或關閉後台即清除） */
+let adminPass=null;
+let adminMembers=null; /* 後台會員清單（僅記憶體） */
 async function sbSaveSetting(key,value){
-  await sbFetch('fs_settings',{method:'POST',
-    headers:{'Prefer':'resolution=merge-duplicates,return=minimal'},
-    body:JSON.stringify({key,value})});
-}
-async function sbLoadUser(phone){
-  const rows=await sbFetch('fs_users?phone=eq.'+encodeURIComponent(phone)+'&limit=1');
-  return(rows&&rows[0])||null;
-}
-async function sbSaveUser(phone,data){
-  await sbFetch('fs_users',{method:'POST',
-    headers:{'Prefer':'resolution=merge-duplicates,return=minimal'},
-    body:JSON.stringify({phone,...data})});
-}
-async function sbInsertOrder(phone,order){
-  await sbFetch('fs_orders',{method:'POST',
-    headers:{'Prefer':'return=minimal'},
-    body:JSON.stringify({phone,items:order.items||null,coupon:order.coupon||null,
-      total:order.total||0,note:order.note||'',time_pref:order.time||'',
-      created_at:new Date().toISOString()})});
-}
-async function sbInsertBooking(phone,bk){
-  await sbFetch('fs_bookings',{method:'POST',
-    headers:{'Prefer':'return=minimal'},
-    body:JSON.stringify({phone,service:bk.service||'',date:bk.date||'',
-      slot:bk.slot||'',note:bk.note||'',created_at:new Date().toISOString()})});
+  if(!adminPass){toast('請重新登入後台再儲存');return}
+  const res=await sbRpc('fs_admin_save_setting',{p_admin_pass:adminPass,p_key:key,p_value:value});
+  if(!res.ok)toast('雲端同步失敗：'+sbErrMsg(res));
 }
 /* 頁面載入：從 Supabase 同步最新設定 */
 (async()=>{
@@ -2368,15 +2390,15 @@ const SVC_ICONS={
   design:'<svg viewBox="0 0 48 48"><path d="M14 11 L34 11 L42 22 L24 41 L6 22 Z" fill="url(#svcGrad2)"/><path d="M14 11 L24 22 L34 11 M6 22 L42 22 M24 22 L24 41 M14 11 L18.5 22 M34 11 L29.5 22 M18.5 22 L24 41 M29.5 22 L24 41" stroke="#fff" stroke-width="1.7" fill="none" opacity=".8" stroke-linejoin="round"/><path d="M10 8 l1 2.6 2.6 1 -2.6 1 -1 2.6 -1-2.6 -2.6-1 2.6-1z" fill="url(#svcGrad)"/></svg>',
   custom:'<svg viewBox="0 0 48 48"><path d="M33.5 7 L41 14.5 L23 32.5 C20.5 35 15.8 35.3 14.5 34 C13.2 32.7 13.5 28 16 25.5 Z" fill="url(#svcGrad2)"/><path d="M33.5 7 L41 14.5 L36.8 18.7 L29.3 11.2 Z" fill="url(#svcGrad)"/><path d="M14.5 34 C11.5 35 9.5 37.5 8.5 41 C12 40 14.5 38 15.5 35 Z" fill="url(#svcGrad)"/><path d="M31 10.5 L37.5 17" stroke="#fff" stroke-width="1.8" stroke-linecap="round" opacity=".8"/><path d="M9 15 C14 10.5 19.5 14 14.5 18.5" stroke="url(#svcGrad)" stroke-width="2.2" stroke-linecap="round" fill="none" opacity=".75"/><circle cx="40" cy="27" r="2" fill="url(#svcGrad)" opacity=".8"/></svg>'
 };
-function svcIcon(s){return SVC_ICONS[s.icon]||s.icon||'✦'}
+function svcIcon(s){return Object.prototype.hasOwnProperty.call(SVC_ICONS,s.icon)?SVC_ICONS[s.icon]:esc(s.icon||'✦')}
 
 function renderServices(){
   document.getElementById('svcGrid').innerHTML=services.map((s,i)=>
     '<div class="svc">'+
       '<div class="icon">'+svcIcon(s)+'</div>'+
-      '<h3>'+s.name+'</h3>'+
-      '<p>'+(s.desc||'')+'</p>'+
-      '<div class="price">'+(s.priceText||(s.price>0?'NT$ '+s.price.toLocaleString('zh-Hant-TW')+' 起':'官方 LINE 諮詢報價'))+'</div>'+
+      '<h3>'+esc(s.name)+'</h3>'+
+      '<p>'+esc(s.desc||'')+'</p>'+
+      '<div class="price">'+esc(s.priceText||(s.price>0?'NT$ '+(+s.price).toLocaleString('zh-Hant-TW')+' 起':'官方 LINE 諮詢報價'))+'</div>'+
       (s.price>0
         ?'<button class="svc-add" data-book="'+i+'">預約此服務</button>'
         :'<button class="svc-add" data-lineask="1">LINE 諮詢</button>')+
@@ -2397,13 +2419,13 @@ let works=store.get('fs_works_v2')||worksDefaults();
 
 function renderWorks(){
   document.getElementById('worksGrid').innerHTML=works.map(w=>
-    '<figure class="work" data-cat="'+w.cat+'" data-desc="'+String(w.desc||'').replace(/"/g,'&quot;')+'">'+
+    '<figure class="work" data-cat="'+esc(w.cat)+'" data-desc="'+esc(w.desc||'')+'">'+
       '<div class="nail">'+
-        (w.img?'<img src="'+w.img+'" alt="'+w.title+'">':(w.svg||'<div class="ph-default"></div>'))+
+        (safeUrl(w.img)?'<img src="'+esc(safeUrl(w.img))+'" alt="'+esc(w.title)+'">':(svgImg(w.svg)||'<div class="ph-default"></div>'))+
       '</div>'+
       '<figcaption>'+
-        '<div class="w-title">'+w.title+'</div>'+
-        '<div class="w-tag">'+(WK_CATS[w.cat]||w.cat)+'</div>'+
+        '<div class="w-title">'+esc(w.title)+'</div>'+
+        '<div class="w-tag">'+esc(WK_CATS[w.cat]||w.cat)+'</div>'+
       '</figcaption>'+
     '</figure>'
   ).join('');
@@ -2440,10 +2462,10 @@ function renderCart(){
   }else{
     wrap.innerHTML=cart.map((i,idx)=>
       '<div class="cart-item">'+
-        '<div class="ci-info"><div class="ci-name">'+i.name+'</div><div class="ci-price">'+fmt(i.price)+'</div></div>'+
+        '<div class="ci-info"><div class="ci-name">'+esc(i.name)+'</div><div class="ci-price">'+fmt(+i.price||0)+'</div></div>'+
         '<div class="qty">'+
           '<button data-act="minus" data-i="'+idx+'" aria-label="減少數量">−</button>'+
-          '<span class="q">'+i.qty+'</span>'+
+          '<span class="q">'+esc(i.qty)+'</span>'+
           '<button data-act="plus" data-i="'+idx+'" aria-label="增加數量">＋</button>'+
         '</div>'+
       '</div>'
@@ -2496,6 +2518,7 @@ function openCart(){
 function closeAll(){
   cartDrawer.classList.remove('open');
   memberModal.classList.remove('open');
+  if(adminModal.classList.contains('open')){adminPass=null;adminMembers=null;}
   adminModal.classList.remove('open');
   scrim.classList.remove('show');
   document.body.style.overflow='';
@@ -2511,23 +2534,55 @@ scrim.addEventListener('click',closeAll);
 function getUsers(){return store.get('fs_users')||{}}
 function saveUsers(u){store.set('fs_users',u)}
 function session(){return store.get('fs_session')||null}
+function sessionToken(){return store.get('fs_token')||null}
+function memberAuth(){return{p_phone:session(),p_token:sessionToken()}}
 function ordersKey(acc){return 'fs_orders_'+acc}
-
-/* ===== 折價券 ===== */
-function issueCoupon(acc,amount,source){
-  const users=getUsers();
-  if(!users[acc])return;
-  (users[acc].coupons=users[acc].coupons||[]).push({
-    id:'c'+Date.now()+Math.floor(Math.random()*1e4),
-    amount,source,
-    created:new Date().toLocaleDateString('zh-Hant-TW'),
-    status:'unused'
-  });
-  saveUsers(users);
-  sbSaveUser(acc,users[acc]);/* 同步 Supabase */
+/* 伺服器回傳的會員資料存成本機快取（不含密碼雜湊） */
+function cacheMember(acc,row){
+  if(!acc||!row)return;
+  const u={...row};delete u.passHash;
+  u.phone=row.contact_phone||row.phone||acc;
+  const users=getUsers();users[acc]=u;saveUsers(users);
 }
+function setMemberSession(acc,token,row){
+  store.set('fs_session',acc);store.set('fs_token',token);
+  cacheMember(acc,row);
+}
+function clearMemberSession(){
+  const acc=session();
+  const users=getUsers();if(acc)delete users[acc];saveUsers(users);
+  store.del('fs_session');store.del('fs_token');
+}
+function onSessionErr(res){
+  if(res&&res.error==='session'){clearMemberSession();renderMemberArea();}
+}
+/* 舊版快取曾含密碼雜湊與其他帳號資料：只保留目前登入者（且需有伺服器登入憑證） */
+(()=>{
+  const acc=session(),users=getUsers(),keep={};
+  if(acc&&sessionToken()&&users[acc]){keep[acc]={...users[acc]};delete keep[acc].passHash;}
+  else{store.del('fs_session');store.del('fs_token');}
+  saveUsers(keep);
+})();
+/* 從伺服器更新目前會員資料（折價券等） */
+async function refreshMember(){
+  const acc=session();if(!acc||!sessionToken())return;
+  const res=await sbRpc('fs_me',memberAuth());
+  if(res.ok&&res.user)cacheMember(acc,res.user);
+  else if(res.error==='session')clearMemberSession();
+  try{renderMemberArea()}catch(e){}
+}
+
+/* ===== 折價券（發券與核銷都在伺服器端處理） ===== */
+async function issueCoupon(acc,amount,source){
+  if(!adminPass)return false;
+  const res=await sbRpc('fs_admin_grant_coupon',{p_admin_pass:adminPass,p_phone:acc,p_amount:amount,p_source:source});
+  if(!res.ok){toast('發券失敗：'+sbErrMsg(res));return false}
+  if(adminMembers&&res.user)adminMembers[acc]=res.user;
+  return true;
+}
+function memberRec(acc){return (adminMembers&&adminMembers[acc])||getUsers()[acc]||null}
 function unusedCoupons(acc){
-  const u=getUsers()[acc];
+  const u=memberRec(acc);
   return (u&&u.coupons||[]).filter(c=>c.status==='unused');
 }
 function rewardCouponFor(paid){
@@ -2567,33 +2622,30 @@ document.getElementById('authSubmit').addEventListener('click',async()=>{
   const acc=document.getElementById('authAccount').value.trim();
   const pass=document.getElementById('authPass').value;
   const err=document.getElementById('authError');
+  const btn=document.getElementById('authSubmit');
   if(!acc||!pass){err.textContent='請輸入帳號與密碼';return}
-  const users=getUsers();
   if(authMode==='register'){
     const name=document.getElementById('regName').value.trim();
     const pass2=document.getElementById('regPass2').value;
     if(!name){err.textContent='請輸入姓名';return}
     if(pass.length<4){err.textContent='密碼至少需要 4 碼';return}
     if(pass!==pass2){err.textContent='兩次輸入的密碼不一致';return}
-    if(users[acc]){err.textContent='這個帳號已經註冊過了，請直接登入';return}
-        const gender=document.getElementById('regGender').value;
+    const gender=document.getElementById('regGender').value;
     const regBirthday=document.getElementById('regBirthday').value;
-    users[acc]={name,phone:acc,gender,birthday:regBirthday,passHash:await hashStr(pass)};
-    saveUsers(users);
-    store.set('fs_session',acc);
-    issueCoupon(acc,100,'入會禮');
-    sbSaveUser(acc,getUsers()[acc]);/* 同步到 Supabase */
+    btn.disabled=true;
+    const res=await sbRpc('fs_register',{p_phone:acc,p_hash:await hashStr(pass),p_name:name,p_gender:gender,p_birthday:regBirthday});
+    btn.disabled=false;
+    if(!res.ok){err.textContent=sbErrMsg(res);return}
+    setMemberSession(acc,res.token,res.user);
     toast('註冊成功，已送妳 $100 折價券 ✦');
     renderMemberArea();
   }else{
-    let u=users[acc];
-    if(!u){/* 嘗試從 Supabase 讀取 */
-      const sb=await sbLoadUser(acc);
-      if(sb){users[acc]=sb;saveUsers(users);u=sb;}
-    }
-    if(!u||u.passHash!==await hashStr(pass)){err.textContent='帳號或密碼不正確';return}
-    store.set('fs_session',acc);
-    toast('歡迎回來，'+u.name+' ✦');
+    btn.disabled=true;
+    const res=await sbRpc('fs_login',{p_phone:acc,p_hash:await hashStr(pass)});
+    btn.disabled=false;
+    if(!res.ok){err.textContent=sbErrMsg(res);return}
+    setMemberSession(acc,res.token,res.user);
+    toast('歡迎回來，'+((res.user&&res.user.name)||'')+' ✦');
     renderMemberArea();
   }
 });
@@ -2621,9 +2673,9 @@ function renderMemberArea(){
     ?'<div class="no-orders">還沒有折價券 ☁️</div>'
     :cps.map(c=>
       '<div class="order-card"'+(c.status==='used'?' style="opacity:.55"':'')+'>'+
-        '<div class="o-date">'+c.created+'　·　'+c.source+'</div>'+
-        '<div class="o-items">折價券 NT$ '+c.amount+'</div>'+
-        '<div class="o-total">'+(c.status==='unused'?'✦ 可使用':'已於 '+(c.usedAt||'')+' 使用')+'</div>'+
+        '<div class="o-date">'+esc(c.created)+'　·　'+esc(c.source)+'</div>'+
+        '<div class="o-items">折價券 NT$ '+esc(c.amount)+'</div>'+
+        '<div class="o-total">'+(c.status==='unused'?'✦ 可使用':'已於 '+esc(c.usedAt||'')+' 使用')+'</div>'+
       '</div>'
     ).join('');
   const list=document.getElementById('orderList');
@@ -2632,14 +2684,14 @@ function renderMemberArea(){
     :orders.map(o=>
       o.kind==='booking'
       ?'<div class="order-card">'+
-        '<div class="o-date">'+o.date+'　·　線上預約</div>'+
-        '<div class="o-items">'+o.service+'　'+o.when+'</div>'+
+        '<div class="o-date">'+esc(o.date)+'　·　線上預約</div>'+
+        '<div class="o-items">'+esc(o.service)+'　'+esc(o.when)+'</div>'+
         '<div class="o-total">價格以現場確認為準</div>'+
        '</div>'
       :'<div class="order-card">'+
-        '<div class="o-date">'+o.date+'　·　'+(o.kind==='pos'?'店內消費':'商品訂單')+'</div>'+
-        '<div class="o-items">'+o.items.map(i=>i.name+' x'+i.qty).join('、')+'</div>'+
-        '<div class="o-total">'+fmt(o.total)+'</div>'+
+        '<div class="o-date">'+esc(o.date)+'　·　'+(o.kind==='pos'?'店內消費':'商品訂單')+'</div>'+
+        '<div class="o-items">'+esc((o.items||[]).map(i=>i.name+' x'+i.qty).join('、'))+'</div>'+
+        '<div class="o-total">'+fmt(+o.total||0)+'</div>'+
        '</div>'
     ).join('');
 }
@@ -2679,29 +2731,28 @@ document.querySelectorAll('#memberView .tab-btn').forEach(btn=>{
 });
 
 /* 儲存個人資料 */
-document.getElementById('saveProfile').addEventListener('click',()=>{
+document.getElementById('saveProfile').addEventListener('click',async()=>{
   const oldAcc=session();if(!oldAcc)return;
   const newAcc=document.getElementById('mAccount').value.trim();
   if(!newAcc){toast('帳號不能空白');return}
-  const users=getUsers();
-  /* 帳號變更：搬移會員資料與紀錄 */
-  if(newAcc!==oldAcc){
-    if(users[newAcc]){toast('這個帳號已被使用');return}
-    users[newAcc]=users[oldAcc];
-    delete users[oldAcc];
+  const res=await sbRpc('fs_update_profile',{...memberAuth(),
+    p_name:document.getElementById('mName').value.trim(),
+    p_contact_phone:document.getElementById('mPhone').value.trim(),
+    p_gender:document.getElementById('mGender').value,
+    p_birthday:document.getElementById('mBirthday').value,
+    p_new_phone:newAcc
+  });
+  if(!res.ok){toast(res.error==='phone_taken'?'這個帳號已被使用':sbErrMsg(res));onSessionErr(res);return}
+  const acc=res.phone||newAcc;
+  /* 帳號變更：搬移此裝置上的訂單紀錄 */
+  if(acc!==oldAcc){
+    const users=getUsers();delete users[oldAcc];saveUsers(users);
     const recs=store.get(ordersKey(oldAcc));
-    if(recs){store.set(ordersKey(newAcc),recs);store.del(ordersKey(oldAcc))}
-    store.set('fs_session',newAcc);
+    if(recs){store.set(ordersKey(acc),recs);store.del(ordersKey(oldAcc))}
+    store.set('fs_session',acc);
   }
-  users[newAcc]={...users[newAcc],
-    name:document.getElementById('mName').value.trim(),
-    phone:document.getElementById('mPhone').value.trim(),
-    gender:document.getElementById('mGender').value,
-    birthday:document.getElementById('mBirthday').value
-  };
-  saveUsers(users);
-  sbSaveUser(newAcc,users[newAcc]);/* 同步 Supabase */
-  toast(newAcc!==oldAcc?'資料已儲存，帳號已更新 ✓':'資料已儲存 ✓');
+  cacheMember(acc,res.user);
+  toast(acc!==oldAcc?'資料已儲存，帳號已更新 ✓':'資料已儲存 ✓');
   renderMemberArea();
 });
 
@@ -2714,18 +2765,16 @@ document.getElementById('changePass').addEventListener('click',async()=>{
   if(!pwOld||!pwNew){toast('請填寫目前密碼與新密碼');return}
   if(pwNew.length<4){toast('新密碼至少需要 4 碼');return}
   if(pwNew!==pwNew2){toast('兩次輸入的新密碼不一致');return}
-  const users=getUsers();
-  if(users[acc].passHash!==await hashStr(pwOld)){toast('目前密碼不正確');return}
-  users[acc].passHash=await hashStr(pwNew);
-  saveUsers(users);
-  sbSaveUser(acc,users[acc]);/* 同步 Supabase */
+  const res=await sbRpc('fs_change_password',{...memberAuth(),p_old_hash:await hashStr(pwOld),p_new_hash:await hashStr(pwNew)});
+  if(!res.ok){toast(res.error==='bad_credentials'?'目前密碼不正確':sbErrMsg(res));onSessionErr(res);return}
   ['pwOld','pwNew','pwNew2'].forEach(id=>document.getElementById(id).value='');
   toast('密碼已更新 ✓');
 });
 
 /* 登出 */
 document.getElementById('logoutBtn').addEventListener('click',()=>{
-  store.del('fs_session');
+  if(sessionToken())sbRpc('fs_logout',memberAuth());
+  clearMemberSession();
   toast('已登出');
   showAuthMode('login');
   renderMemberArea();
@@ -2735,11 +2784,10 @@ document.getElementById('logoutBtn').addEventListener('click',()=>{
 document.getElementById('deleteAccount').addEventListener('click',async()=>{
   const acc=session();if(!acc)return;
   if(!await appConfirm('確定要刪除帳號「'+acc+'」與其所有訂單紀錄嗎？此動作無法復原。'))return;
-  const users=getUsers();
-  delete users[acc];
-  saveUsers(users);
+  const res=await sbRpc('fs_delete_account',memberAuth());
+  if(!res.ok){toast(sbErrMsg(res));onSessionErr(res);return}
+  clearMemberSession();
   store.del(ordersKey(acc));
-  store.del('fs_session');
   toast('帳號已刪除');
   renderMemberArea();
 });
@@ -2787,7 +2835,7 @@ function renderCkCoupons(acc){
   wrap.style.display='';
   chips.innerHTML=cps.map(c=>
     '<button class="chip ck-cp-chip'+(ckCoupon&&ckCoupon.id===c.id?' active':'')+
-    '" data-cpid="'+c.id+'">折 NT$'+c.amount+'（'+c.source+'）</button>'
+    '" data-cpid="'+esc(c.id)+'">折 NT$'+esc(c.amount)+'（'+esc(c.source)+'）</button>'
   ).join('');
   chips.querySelectorAll('.ck-cp-chip').forEach(b=>{
     b.addEventListener('click',()=>{
@@ -2815,7 +2863,7 @@ function updateCkTotals(){
   }
 }
 
-document.getElementById('submitOrder').addEventListener('click',()=>{
+document.getElementById('submitOrder').addEventListener('click',async()=>{
   const _ck=session();
   if(!_ck||!getUsers()[_ck]){toast('請先登入會員 ✦');openMember();return}
   const _cu=getUsers()[_ck]||{};
@@ -2833,21 +2881,28 @@ document.getElementById('submitOrder').addEventListener('click',()=>{
     coupon:ckCoupon?{id:ckCoupon.id,amount:disc}:null,
     total:paid
   };
-  /* 登入會員：核銷折價券、寫入訂單、滿額發券 */
+  /* 登入會員：由伺服器核銷折價券、寫入訂單、滿額發券 */
   const acc=session();
   if(acc){
-    if(ckCoupon){
-      const us=getUsers();
-      const cp=(us[acc].coupons||[]).find(x=>x.id===ckCoupon.id);
-      if(cp)cp.status='used';
-      saveUsers(us);
+    const btn=document.getElementById('submitOrder');
+    btn.disabled=true;
+    const res=await sbRpc('fs_create_order',{...memberAuth(),
+      p_items:order.items.map(i=>({name:i.name,price:i.price,qty:i.qty})),
+      p_coupon_id:ckCoupon?ckCoupon.id:null,
+      p_note:order.note,p_time_pref:order.time});
+    btn.disabled=false;
+    if(!res.ok){
+      toast('訂單送出失敗：'+sbErrMsg(res));
+      if(res.error==='coupon'){refreshMember().then(()=>{ckCoupon=null;renderCkCoupons(acc);updateCkTotals()})}
+      if(res.error==='session'){clearMemberSession();openMember()}
+      return;
     }
+    cacheMember(acc,res.user);
+    order.total=res.total;
+    if(order.coupon)order.coupon.amount=res.discount;
     const orders=store.get(ordersKey(acc))||[];
     orders.unshift(order);
     store.set(ordersKey(acc),orders);
-    sbInsertOrder(acc,order);
-    const reward=rewardCouponFor(paid);
-    if(reward)issueCoupon(acc,reward,'滿額回饋');
   }
   lastOrderText=buildOrderText(order);
   copyText(lastOrderText).then(()=>toast('訂單內容已複製 ✓'));
@@ -2890,7 +2945,7 @@ function appConfirm(msg){
   return new Promise(res=>{
     const ov=document.createElement('div');
     ov.id='appConfirm';
-    ov.innerHTML='<div class="ac-card"><p>'+msg+'</p><div class="ac-btns">'+
+    ov.innerHTML='<div class="ac-card"><p>'+esc(msg)+'</p><div class="ac-btns">'+
       '<button class="btn btn-ghost ac-no">取消</button>'+
       '<button class="btn btn-primary ac-yes">確認</button></div></div>';
     document.body.appendChild(ov);
@@ -2926,10 +2981,10 @@ function bkSlotDisabled(dateStr,slot){
 
 function renderBkServices(){
   document.getElementById('bkServices').innerHTML=services.map(s=>
-    '<button class="bk-svc'+(bk.service===s.name?' sel':'')+'" data-svc="'+s.name+'">'+
+    '<button class="bk-svc'+(bk.service===s.name?' sel':'')+'" data-svc="'+esc(s.name)+'">'+
       '<span class="bs-ico">'+svcIcon(s)+'</span>'+
-      '<span class="bs-name">'+s.name+'</span>'+
-      '<span class="bs-price">'+(s.priceText||(s.price>0?'NT$ '+s.price.toLocaleString('zh-Hant-TW')+' 起':'LINE 諮詢報價'))+'</span>'+
+      '<span class="bs-name">'+esc(s.name)+'</span>'+
+      '<span class="bs-price">'+esc(s.priceText||(s.price>0?'NT$ '+(+s.price).toLocaleString('zh-Hant-TW')+' 起':'LINE 諮詢報價'))+'</span>'+
     '</button>'
   ).join('');
 }
@@ -2960,7 +3015,7 @@ function renderBkSlots(){
   const daySlots=slotsForDate(bk.date);
   el.innerHTML=daySlots.length?daySlots.map(s=>{
     const dis=bkSlotDisabled(bk.date,s);
-    return '<button class="chip'+(bk.slot===s?' sel':'')+'" data-slot="'+s+'"'+(dis?' disabled':'')+'>'+s+'</button>';
+    return '<button class="chip'+(bk.slot===s?' sel':'')+'" data-slot="'+esc(s)+'"'+(dis?' disabled':'')+'>'+esc(s)+'</button>';
   }).join(''):'<span class="bk-hint">此日未開放預約</span>';
 }
 function renderBkSummary(){
@@ -2975,9 +3030,9 @@ function renderBkSummary(){
   if(bk.slot)parts.push('時段：'+bk.slot);
   el.style.display='';
   el.innerHTML='<div class="bs-rows">'+
-    (bk.service?'<span class="bs-row"><i>✦</i>'+bk.service+'</span>':'')+
-    (bk.date?'<span class="bs-row"><i>✿</i>'+bk.date+'（週'+WD_ZH[new Date(bk.date+'T00:00:00').getDay()]+'）</span>':'')+
-    (bk.slot?'<span class="bs-row"><i>❖</i>'+bk.slot+'</span>':'')+
+    (bk.service?'<span class="bs-row"><i>✦</i>'+esc(bk.service)+'</span>':'')+
+    (bk.date?'<span class="bs-row"><i>✿</i>'+esc(bk.date)+'（週'+WD_ZH[new Date(bk.date+'T00:00:00').getDay()]+'）</span>':'')+
+    (bk.slot?'<span class="bs-row"><i>❖</i>'+esc(bk.slot)+'</span>':'')+
   '</div>';
   /* 基本資料從帳號自動帶入（欄位已移除，由送出時讀取）*/
 }
@@ -3020,7 +3075,7 @@ function buildBkText(o){
     '——來自官網線上預約';
 }
 
-document.getElementById('bkSubmit').addEventListener('click',()=>{
+document.getElementById('bkSubmit').addEventListener('click',async()=>{
   const _acc=session();
   if(!_acc||!getUsers()[_acc]){toast('請先登入會員 ✦');openMember();return}
   if(!bk.service){toast('請選擇服務項目');return}
@@ -3039,6 +3094,15 @@ document.getElementById('bkSubmit').addEventListener('click',()=>{
   /* 登入會員寫入預約紀錄 */
   const acc=session();
   if(acc){
+    const btn=document.getElementById('bkSubmit');
+    btn.disabled=true;
+    const res=await sbRpc('fs_create_booking',{...memberAuth(),p_service:o.service,p_date:bk.date,p_slot:bk.slot,p_note:o.note});
+    btn.disabled=false;
+    if(!res.ok){
+      toast('預約送出失敗：'+sbErrMsg(res));
+      if(res.error==='session'){clearMemberSession();openMember()}
+      return;
+    }
     const recs=store.get(ordersKey(acc))||[];
     recs.unshift({
       kind:'booking',
@@ -3047,7 +3111,6 @@ document.getElementById('bkSubmit').addEventListener('click',()=>{
       items:[],total:0
     });
     store.set(ordersKey(acc),recs);
-    sbInsertBooking(acc,{service:o.service,date:bk.date,slot:bk.slot,note:o.note});
   }
   lastBkText=buildBkText(o);
   copyText(lastBkText).then(()=>toast('預約內容已複製 ✓'));
@@ -3087,10 +3150,12 @@ document.querySelectorAll('[data-atab]').forEach(b=>{
     if(b.dataset.atab==='imgs')renderImgAdmin();
     if(b.dataset.atab==='report')renderReport();
     if(b.dataset.atab==='resetpw'){
-      const sel=document.getElementById('rpAccount');
-      const users=getUsers();
-      sel.innerHTML='<option value="">請選擇會員</option>'+
-        Object.keys(users).map(acc=>'<option value="'+acc+'">'+users[acc].name+'（'+acc+'）</option>').join('');
+      loadAdminMembers().then(()=>{
+        const sel=document.getElementById('rpAccount');
+        const users=adminMembers||{};
+        sel.innerHTML='<option value="">請選擇會員</option>'+
+          Object.keys(users).map(acc=>'<option value="'+esc(acc)+'">'+esc(users[acc].name)+'（'+esc(acc)+'）</option>').join('');
+      });
     }
   });
 });
@@ -3101,10 +3166,10 @@ document.getElementById('rpSubmit').addEventListener('click',async()=>{
   const pass=document.getElementById('rpNewPass').value;
   if(!acc){toast('請選擇會員');return}
   if(!pass||pass.length<4){toast('新密碼至少需要 4 碼');return}
-  const users=getUsers();
+  const users=adminMembers||{};
   if(!users[acc]){toast('找不到此會員');return}
-  users[acc].passHash=await hashStr(pass);
-  saveUsers(users);
+  const res=await sbRpc('fs_admin_reset_password',{p_admin_pass:adminPass,p_phone:acc,p_new_hash:await hashStr(pass)});
+  if(!res.ok){toast('重置失敗：'+sbErrMsg(res));return}
   document.getElementById('rpNewPass').value='';
   toast('「'+users[acc].name+'」的密碼已重置 ✓');
 });
@@ -3123,17 +3188,17 @@ function renderAbk(){
       if(!ds.length)return '<span class="bk-hint">週'+WD_ZH[wd]+' 為公休日</span>';
       return ds.map(s=>{
         const blocked=(adminBk.blockedSlots[date]||[]).includes(s);
-        return '<button class="chip'+(blocked?' sel':'')+'" data-abks="'+s+'"'+(dayBlocked?' disabled':'')+'>'+s+(blocked?' ✕':'')+'</button>';
+        return '<button class="chip'+(blocked?' sel':'')+'" data-abks="'+esc(s)+'"'+(dayBlocked?' disabled':'')+'>'+esc(s)+(blocked?' ✕':'')+'</button>';
       }).join('');
     })();
   /* 已設定清單 */
   const items=[];
   adminBk.blockedDates.forEach(d=>items.push(
-    '<div class="abk-item"><span>'+d+'　整日不可預約</span><button class="rm" data-rmd="'+d+'">✕</button></div>'
+    '<div class="abk-item"><span>'+esc(d)+'　整日不可預約</span><button class="rm" data-rmd="'+esc(d)+'">✕</button></div>'
   ));
   Object.keys(adminBk.blockedSlots).sort().forEach(d=>{
     (adminBk.blockedSlots[d]||[]).forEach(s=>items.push(
-      '<div class="abk-item"><span>'+d+'　'+s+' 已滿</span><button class="rm" data-rmsd="'+d+'" data-rmss="'+s+'">✕</button></div>'
+      '<div class="abk-item"><span>'+esc(d)+'　'+esc(s)+' 已滿</span><button class="rm" data-rmsd="'+esc(d)+'" data-rmss="'+esc(s)+'">✕</button></div>'
     ));
   });
   document.getElementById('abkList').innerHTML=items.length?items.join(''):'<p class="admin-tip">尚未設定任何不可預約的日期或時段</p>';
@@ -3180,7 +3245,7 @@ function renderAbkWeekMgr(){
       '<b>週'+WD_ZH[w]+'</b>'+
       '<span class="abk-day-chips">'+
         (slots.length
-          ?slots.map(s=>'<button class="chip" data-rmw="'+w+'" data-rms="'+s+'" title="點擊移除">'+s+' ✕</button>').join('')
+          ?slots.map(s=>'<button class="chip" data-rmw="'+w+'" data-rms="'+esc(s)+'" title="點擊移除">'+esc(s)+' ✕</button>').join('')
           :'<span class="abk-closed-tag">公休</span>')+
       '</span>'+
       '<span class="abk-day-add">'+
@@ -3243,12 +3308,12 @@ function renderSvcAdmin(){
     return '<div class="admin-row'+(dirty?' dirty':'')+'" style="grid-template-columns:1fr">'+
       '<div class="ar-fields">'+
         '<div style="display:flex;gap:8px">'+
-          '<input data-si="'+i+'" data-sf="icon" value="'+String(svcVal(i,'icon')||'').replace(/"/g,'&quot;')+'" placeholder="圖示代號" title="可填 care/deep/gel/sale/design/custom 或任何文字符號" style="width:80px">'+
-          '<input data-si="'+i+'" data-sf="name" value="'+String(svcVal(i,'name')).replace(/"/g,'&quot;')+'" placeholder="服務名稱" style="flex:1">'+
-          '<input data-si="'+i+'" data-sf="price" type="number" value="'+svcVal(i,'price')+'" placeholder="POS價" style="width:90px">'+
+          '<input data-si="'+i+'" data-sf="icon" value="'+esc(svcVal(i,'icon')||'')+'" placeholder="圖示代號" title="可填 care/deep/gel/sale/design/custom 或任何文字符號" style="width:80px">'+
+          '<input data-si="'+i+'" data-sf="name" value="'+esc(svcVal(i,'name'))+'" placeholder="服務名稱" style="flex:1">'+
+          '<input data-si="'+i+'" data-sf="price" type="number" value="'+esc(svcVal(i,'price'))+'" placeholder="POS價" style="width:90px">'+
         '</div>'+
-        '<input data-si="'+i+'" data-sf="priceText" value="'+String(svcVal(i,'priceText')||'').replace(/"/g,'&quot;')+'" placeholder="價格顯示文字（如：手 NT$300｜足 NT$500）">'+
-        '<input data-si="'+i+'" data-sf="desc" value="'+String(svcVal(i,'desc')||'').replace(/"/g,'&quot;')+'" placeholder="服務說明">'+
+        '<input data-si="'+i+'" data-sf="priceText" value="'+esc(svcVal(i,'priceText')||'')+'" placeholder="價格顯示文字（如：手 NT$300｜足 NT$500）">'+
+        '<input data-si="'+i+'" data-sf="desc" value="'+esc(svcVal(i,'desc')||'')+'" placeholder="服務說明">'+
         '<div class="ar-actions">'+
           '<button class="ar-btn'+(dirty?' save-hot':'')+'" data-ssave="'+i+'">'+(dirty?'儲存變更':'無變更')+'</button>'+
           '<button class="ar-btn danger" data-sdel="'+i+'">刪除服務</button>'+
@@ -3319,15 +3384,15 @@ function renderWkAdmin(){
     const img=wkVal(i,'img');
     return '<div class="admin-row'+(dirty?' dirty':'')+'">'+
       '<button class="ar-img" data-wup="'+i+'" title="點擊更換圖片">'+
-        (img?'<img src="'+img+'" alt="">':(w.svg?'<span style="font-size:.62rem;letter-spacing:.1em;color:#6E6478">原創<br>SVG</span>':'<span style="font-size:.6rem;letter-spacing:.1em;color:#9A8FA5">尚未<br>設圖</span>'))+
+        (safeUrl(img)?'<img src="'+esc(safeUrl(img))+'" alt="">':(w.svg?'<span style="font-size:.62rem;letter-spacing:.1em;color:#6E6478">原創<br>SVG</span>':'<span style="font-size:.6rem;letter-spacing:.1em;color:#9A8FA5">尚未<br>設圖</span>'))+
         '<span class="ar-img-hint">更換</span>'+
       '</button>'+
       '<div class="ar-fields">'+
-        '<input data-wi="'+i+'" data-wf="title" value="'+String(wkVal(i,'title')).replace(/"/g,'&quot;')+'" placeholder="作品名稱">'+
+        '<input data-wi="'+i+'" data-wf="title" value="'+esc(wkVal(i,'title'))+'" placeholder="作品名稱">'+
         '<select class="pos-in" data-wi="'+i+'" data-wf="cat">'+
           Object.keys(WK_CATS).map(c=>'<option value="'+c+'"'+(wkVal(i,'cat')===c?' selected':'')+'>'+WK_CATS[c]+'</option>').join('')+
         '</select>'+
-        '<input data-wi="'+i+'" data-wf="desc" value="'+String(wkVal(i,'desc')||'').replace(/"/g,'&quot;')+'" placeholder="作品介紹（燈箱顯示）">'+
+        '<input data-wi="'+i+'" data-wf="desc" value="'+esc(wkVal(i,'desc')||'')+'" placeholder="作品介紹（燈箱顯示）">'+
         '<div class="ar-actions">'+
           '<button class="ar-btn'+(dirty?' save-hot':'')+'" data-wsave="'+i+'">'+(dirty?'儲存變更':'無變更')+'</button>'+
           '<button class="ar-btn danger" data-wdel="'+i+'">刪除作品</button>'+
@@ -3437,13 +3502,13 @@ function renderReport(){
     ).join('')+'</div>'+
     '<p class="admin-tip" style="margin:16px 0 8px">熱門品項（依營收）</p>'+
     (top.length?'<div class="rp-bars">'+top.map(([n,t])=>
-      '<div class="rp-bar"><span class="rp-d" title="'+n+'">'+n+'</span>'+
+      '<div class="rp-bar"><span class="rp-d" title="'+esc(n)+'">'+esc(n)+'</span>'+
       '<span class="rp-track"><span class="rp-fill" style="width:'+Math.round(t.v/maxTop*100)+'%"></span></span>'+
       '<span class="rp-v">'+fmt(t.v)+'・'+t.c+'件</span></div>'
     ).join('')+'</div>':'<div class="pos-empty">尚無資料</div>')+
     '<p class="admin-tip" style="margin:16px 0 8px">付款方式</p>'+
     (Object.keys(payMap).length?Object.entries(payMap).map(([p,v])=>
-      '<div class="abk-item"><span>'+p+'</span><b style="font-family:var(--en);color:var(--lilac-deep)">'+fmt(v)+'</b></div>'
+      '<div class="abk-item"><span>'+esc(p)+'</span><b style="font-family:var(--en);color:var(--lilac-deep)">'+fmt(v)+'</b></div>'
     ).join(''):'<div class="pos-empty">尚無資料</div>')+
     '<div class="abk-item" style="margin-top:14px"><span>會員消費占比</span><b style="font-family:var(--en);color:var(--lilac-deep)">'+(allV?Math.round(memV/allV*100):0)+'%</b></div>'+
     '<div class="abk-item"><span>折價券折抵累計</span><b style="font-family:var(--en);color:#C2607E">−'+fmt(couponV)+'</b></div>'+
@@ -3462,7 +3527,7 @@ function renderReport(){
       return '<p class="admin-tip" style="margin:16px 0 8px">消費前三名會員</p>'+
         '<div class="rp-bars">'+top3.map((m,i)=>
           '<div class="rp-bar">'+
-            '<span class="rp-d" title="'+m.name+' ('+m.count+'筆)">'+medals[i]+' '+m.name+'</span>'+
+            '<span class="rp-d" title="'+esc(m.name)+' ('+m.count+'筆)">'+medals[i]+' '+esc(m.name)+'</span>'+
             '<span class="rp-track"><span class="rp-fill" style="width:'+Math.round(m.total/maxT*100)+'%"></span></span>'+
             '<span class="rp-v">'+fmt(m.total)+'・'+m.count+'筆</span>'+
           '</div>'
@@ -3491,13 +3556,13 @@ function renderPosItems(){
   const addChip=t=>'<button class="chip pos-add-chip" data-pa="'+t+'">＋ 新增項目</button>';
   document.getElementById('posSvcChips').innerHTML=services.map((s,si)=>
     '<span class="pos-item-wrap">'+
-      '<button class="chip" data-pos-name="'+s.name+'" data-pos-price="'+s.price+'">'+s.name+(s.price?' '+s.price:'')+'</button>'+
+      '<button class="chip" data-pos-name="'+esc(s.name)+'" data-pos-price="'+esc(+s.price||0)+'">'+esc(s.name)+(s.price?' '+esc(s.price):'')+'</button>'+
       '<button class="pos-edit-btn" data-pe-type="svc" data-pe-idx="'+si+'" title="編輯名稱與價格">編輯</button>'+
     '</span>'
   ).join('')+addChip('svc');
   document.getElementById('posProdChips').innerHTML=products.map((p,pi)=>
     '<span class="pos-item-wrap">'+
-      '<button class="chip" data-pos-name="'+p.name+'" data-pos-price="'+p.price+'">'+p.name+' '+p.price+'</button>'+
+      '<button class="chip" data-pos-name="'+esc(p.name)+'" data-pos-price="'+esc(+p.price||0)+'">'+esc(p.name)+' '+esc(p.price)+'</button>'+
       '<button class="pos-edit-btn" data-pe-type="prod" data-pe-idx="'+pi+'" title="編輯名稱與價格">編輯</button>'+
     '</span>'
   ).join('')+addChip('prod');
@@ -3508,8 +3573,8 @@ function renderPosTicket(){
     ?'<div class="pos-empty">結帳單是空的，點上方項目加入</div>'
     :posTicket.map((i,idx)=>
       '<div class="pos-row">'+
-        '<span class="pr-name">'+i.name+'</span>'+
-        '<input class="pos-in pr-price" type="number" data-pp="'+idx+'" value="'+i.price+'">'+
+        '<span class="pr-name">'+esc(i.name)+'</span>'+
+        '<input class="pos-in pr-price" type="number" data-pp="'+idx+'" value="'+esc(i.price)+'">'+
         '<div class="qty">'+
           '<button data-pm="'+idx+'">−</button><span class="q">'+i.qty+'</span><button data-pq="'+idx+'">＋</button>'+
         '</div>'+
@@ -3536,8 +3601,8 @@ function renderPosRecords(){
   el.innerHTML=(list.length===0
     ?'<div class="pos-empty">還沒有銷售紀錄</div>'
     :list.map((s,i)=>
-      '<div class="abk-item"><span>'+s.date+'　'+s.pay+(s.member?'　·　'+s.member.name:'')+(s.coupon?'　·　券−'+s.coupon.amount:'')+'<br><span class="admin-tip">'+
-      s.items.map(x=>x.name+' x'+x.qty).join('、')+'　'+fmt(s.total)+
+      '<div class="abk-item"><span>'+esc(s.date)+'　'+esc(s.pay)+(s.member?'　·　'+esc(s.member.name):'')+(s.coupon?'　·　券−'+esc(s.coupon.amount):'')+'<br><span class="admin-tip">'+
+      esc(s.items.map(x=>x.name+' x'+x.qty).join('、'))+'　'+fmt(+s.total||0)+
       '</span></span><button class="rm" data-delsale="'+i+'">✕</button></div>'
     ).join(''))+
     '<div style="display:flex;gap:8px;margin-top:10px">'+
@@ -3573,17 +3638,17 @@ function renderPosCoupons(){
   document.getElementById('posCouponChips').innerHTML=
     '<button class="chip'+(posCoupon===null?' sel':'')+'" data-coup="">不使用</button>'+
     cps.map(c=>
-      '<button class="chip'+(posCoupon===c.id?' sel':'')+'" data-coup="'+c.id+'">$'+c.amount+'・'+c.source+'</button>'
+      '<button class="chip'+(posCoupon===c.id?' sel':'')+'" data-coup="'+esc(c.id)+'">$'+esc(c.amount)+'・'+esc(c.source)+'</button>'
     ).join('');
   updatePosTotals();
 }
 function renderPosMember(){
   const sel=document.getElementById('posMember');
   const cur=sel.value;
-  const users=getUsers();
+  const users=adminMembers||{};
   sel.innerHTML='<option value="">散客（不指定會員）</option>'+
     Object.keys(users).map(acc=>
-      '<option value="'+acc+'">'+users[acc].name+'（'+acc+'）</option>'
+      '<option value="'+esc(acc)+'">'+esc(users[acc].name)+'（'+esc(acc)+'）</option>'
     ).join('');
   if(cur&&users[cur])sel.value=cur;
 }
@@ -3644,8 +3709,8 @@ function handlePosEdit(e){
   const item=arr[idx];
   const wrap=ed.closest('.pos-item-wrap');
   wrap.innerHTML=
-    '<input class="pos-in pos-ie-n" value="'+item.name+'" style="width:84px">'+
-    '<input class="pos-in pos-ie-p" type="number" value="'+item.price+'" style="width:60px">'+
+    '<input class="pos-in pos-ie-n" value="'+esc(item.name)+'" style="width:84px">'+
+    '<input class="pos-in pos-ie-p" type="number" value="'+esc(item.price)+'" style="width:60px">'+
     '<button class="ar-btn pos-ie-ok">確認</button>'+
     '<button class="ar-btn pos-ie-x">取消</button>'+
     '<button class="ar-btn danger pos-ie-del">刪除</button>';
@@ -3700,13 +3765,25 @@ document.getElementById('posPayChips').addEventListener('click',e=>{
   posPay=b.dataset.pay;renderPosPay();
 });
 /* 結帳 */
-document.getElementById('posCheckout').addEventListener('click',()=>{
+let posBusy=false;
+document.getElementById('posCheckout').addEventListener('click',async()=>{
+  if(posBusy)return;posBusy=true;
+  try{await posCheckoutRun()}finally{posBusy=false}
+});
+async function posCheckoutRun(){
   if(posTicket.length===0){toast('結帳單是空的');return}
   const mAcc=document.getElementById('posMember').value;
-  const mUser=mAcc?getUsers()[mAcc]:null;
+  const mUser=mAcc?memberRec(mAcc):null;
   const{orig,disc,paid}=posPaidN();
+  const saleDate=new Date().toLocaleString('zh-Hant-TW',{hour12:false});
+  /* 會員折價券由伺服器核銷，失敗就不結帳 */
+  if(mUser&&disc){
+    const res=await sbRpc('fs_admin_use_coupon',{p_admin_pass:adminPass,p_phone:mAcc,p_coupon_id:posCoupon,p_used_at:saleDate});
+    if(!res.ok){toast('折價券核銷失敗：'+sbErrMsg(res));return}
+    if(adminMembers&&res.user)adminMembers[mAcc]=res.user;
+  }
   const sale={
-    date:new Date().toLocaleString('zh-Hant-TW',{hour12:false}),
+    date:saleDate,
     d:dstr(new Date()),
     pay:posPay,
     member:mUser?{acc:mAcc,name:mUser.name}:null,
@@ -3719,20 +3796,13 @@ document.getElementById('posCheckout').addEventListener('click',()=>{
   store.set('fs_pos_sales',sales);
   let extra='';
   if(mUser){
-    /* 核銷折價券 */
-    if(disc){
-      const users=getUsers();
-      const c=(users[mAcc].coupons||[]).find(x=>x.id===posCoupon);
-      if(c){c.status='used';c.usedAt=sale.date;saveUsers(users)}
-    }
     /* 記入會員紀錄（以實付計） */
     const recs=store.get(ordersKey(mAcc))||[];
     recs.unshift({kind:'pos',date:sale.date,items:sale.items,total:paid});
     store.set(ordersKey(mAcc),recs);
     /* 滿額禮：依實付金額發券（下次使用） */
     const reward=rewardCouponFor(paid);
-    if(reward){
-      issueCoupon(mAcc,reward,'滿額禮');
+    if(reward&&await issueCoupon(mAcc,reward,'滿額禮')){
       extra='，已送 $'+reward+' 折價券';
     }
   }
@@ -3741,7 +3811,7 @@ document.getElementById('posCheckout').addEventListener('click',()=>{
   posTicket=[];posSave();
   renderPosTicket();renderPosCoupons();renderPosToday();
   if(document.getElementById('posRecords').style.display!=='none')renderPosRecords();
-});
+}
 /* 銷售紀錄開合、刪除、匯出、清空 */
 document.getElementById('posToggleRecords').addEventListener('click',()=>{
   const el=document.getElementById('posRecords');
@@ -3780,7 +3850,17 @@ document.getElementById('posRecords').addEventListener('click',async e=>{
    ============================================================ */
 let adminDraft=null;
 
+/* 後台會員清單（從伺服器讀取，只保存在記憶體） */
+async function loadAdminMembers(){
+  if(!adminPass)return;
+  const res=await sbRpc('fs_admin_list_members',{p_admin_pass:adminPass});
+  if(!res.ok){toast('讀取會員清單失敗：'+sbErrMsg(res));return}
+  adminMembers={};
+  (res.members||[]).forEach(m=>{if(m&&m.phone)adminMembers[m.phone]=m});
+}
+
 function openAdmin(){
+  adminPass=null;adminMembers=null;
   document.getElementById('adminAuth').style.display='';
   document.getElementById('adminPanel').style.display='none';
   document.getElementById('adminPass').value='';
@@ -3793,10 +3873,19 @@ document.getElementById('adminClose').addEventListener('click',closeAll);
 adminModal.addEventListener('click',e=>{if(e.target===adminModal)closeAll()});
 if(location.hash==='#admin')openAdmin();
 
-document.getElementById('adminLogin').addEventListener('click',()=>{
-  if(document.getElementById('adminPass').value!==ADMIN_PASS){
-    document.getElementById('adminError').textContent='管理密碼不正確';return;
+document.getElementById('adminLogin').addEventListener('click',async()=>{
+  const btn=document.getElementById('adminLogin');
+  const pw=document.getElementById('adminPass').value;
+  if(!pw){document.getElementById('adminError').textContent='請輸入管理密碼';return}
+  btn.disabled=true;
+  const res=await sbRpc('fs_admin_verify',{p_admin_pass:pw});
+  btn.disabled=false;
+  if(!res.ok){
+    document.getElementById('adminError').textContent=res.error==='bad_credentials'?'管理密碼不正確':sbErrMsg(res);return;
   }
+  adminPass=pw;
+  document.getElementById('adminPass').value='';
+  await loadAdminMembers();
   adminDraft=products.map(p=>({...p}));
   rowPending={};
   svcDraft=null;svcPending={};
@@ -3828,11 +3917,11 @@ function renderAdminList(){
     const dirty=!!rowPending[i];
     const img=rowVal(i,'img');
     return '<div class="admin-row'+(dirty?' dirty':'')+'">'+
-      '<button class="ar-img" data-up="'+i+'" title="點擊更換圖片">'+(img?'<img src="'+img+'" alt="">':(p.emoji||'✦'))+'<span class="ar-img-hint">更換</span></button>'+
+      '<button class="ar-img" data-up="'+i+'" title="點擊更換圖片">'+(safeUrl(img)?'<img src="'+esc(safeUrl(img))+'" alt="">':esc(p.emoji||'✦'))+'<span class="ar-img-hint">更換</span></button>'+
       '<div class="ar-fields">'+
-        '<input data-i="'+i+'" data-f="name" value="'+String(rowVal(i,'name')).replace(/"/g,'&quot;')+'" placeholder="商品名稱">'+
-        '<input data-i="'+i+'" data-f="price" type="number" value="'+rowVal(i,'price')+'" placeholder="價格">'+
-        '<input data-i="'+i+'" data-f="desc" value="'+String(rowVal(i,'desc')||'').replace(/"/g,'&quot;')+'" placeholder="商品說明（一句話）">'+
+        '<input data-i="'+i+'" data-f="name" value="'+esc(rowVal(i,'name'))+'" placeholder="商品名稱">'+
+        '<input data-i="'+i+'" data-f="price" type="number" value="'+esc(rowVal(i,'price'))+'" placeholder="價格">'+
+        '<input data-i="'+i+'" data-f="desc" value="'+esc(rowVal(i,'desc')||'')+'" placeholder="商品說明（一句話）">'+
         '<div class="ar-actions">'+
           '<button class="ar-btn'+(dirty?' save-hot':'')+'" data-rowsave="'+i+'">'+(dirty?'儲存變更':'無變更')+'</button>'+
           '<button class="ar-btn" data-clear="'+i+'">移除圖片</button>'+
@@ -3951,7 +4040,7 @@ let siteImages=store.get('fs_siteImages')||{};
 function applySiteImages(){
   SITE_IMGS.forEach(s=>{
     const el=document.getElementById(s.el);if(!el)return;
-    el.src=siteImages[s.key]||defaultSiteImages[s.key]||'';
+    el.src=safeUrl(siteImages[s.key])||defaultSiteImages[s.key]||'';
   });
 }
 function persistSiteImages(){
@@ -3966,7 +4055,7 @@ function renderImgAdmin(){
     const cur=siteImages[s.key]||defaultSiteImages[s.key]||'';
     const custom=!!siteImages[s.key];
     return '<div class="admin-row">'+
-      '<button class="ar-img" data-imgup="'+s.key+'" title="點擊更換圖片">'+(cur?'<img src="'+cur+'" alt="">':'✦')+'<span class="ar-img-hint">更換</span></button>'+
+      '<button class="ar-img" data-imgup="'+s.key+'" title="點擊更換圖片">'+(safeUrl(cur)?'<img src="'+esc(safeUrl(cur))+'" alt="">':'✦')+'<span class="ar-img-hint">更換</span></button>'+
       '<div class="ar-fields">'+
         '<div style="font-weight:500;color:var(--ink)">'+s.label+'</div>'+
         '<div class="ar-actions">'+
@@ -4055,7 +4144,9 @@ document.getElementById('adminExport').addEventListener('click',async()=>{
   function putJson(id,obj){
     const re=new RegExp('(<script type="application/json" id="'+id+'">)[\\s\\S]*?(<\\/script>)');
     if(!re.test(src))return false;
-    src=src.replace(re,'$1\n'+JSON.stringify(obj,null,2)+'\n$2');
+    /* 跳脫 <，避免資料中的結束標籤提前結束 JSON 區塊 */
+    const json=JSON.stringify(obj,null,2).replace(/</g,'\\u003c');
+    src=src.replace(re,(m,a,b)=>a+'\n'+json+'\n'+b);
     return true;
   }
   if(!putJson('productData',products)||!putJson('bookingData',bookingCfg)||!putJson('serviceData',services)||!putJson('worksData',works)){
@@ -4063,9 +4154,10 @@ document.getElementById('adminExport').addEventListener('click',async()=>{
   }
   /* 把目前的頁面固定圖片寫進匯出檔（讓下載的 HTML 自帶最新圖） */
   function putImg(elId,dataUrl){
+    dataUrl=safeUrl(dataUrl);
     if(!dataUrl)return;
     const re=new RegExp('(<img id="'+elId+'"[^>]*src=")[^"]*(")');
-    if(re.test(src))src=src.replace(re,'$1'+dataUrl+'$2');
+    if(re.test(src))src=src.replace(re,(m,a,b)=>a+esc(dataUrl)+b);
   }
   SITE_IMGS.forEach(s=>putImg(s.el,siteImages[s.key]||defaultSiteImages[s.key]));
   const blob=new Blob([src],{type:'text/html;charset=utf-8'});
@@ -4087,6 +4179,7 @@ renderWorks();
 renderProducts();
 applySiteImages();
 bkRefresh();
+refreshMember();
 </script>
 </body>
 </html>
